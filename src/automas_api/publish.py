@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
 from .http import MAX_BYTES, get_json
-from .models import validate_status
+from .models import GAMES, validate_status
 
 DEFAULT_BASE_URL = "https://data.auto-mas.top"
 log = logging.getLogger(__name__)
@@ -146,11 +146,12 @@ def _matches(public_url: str, expected: dict, get) -> bool:
 
 
 def publish(
-    content: bytes,
+    content: bytes | None,
     *,
     file_id: int,
     public_url: str,
     token: str,
+    clear_game: str | None = None,
     base_url: str = DEFAULT_BASE_URL,
     change_note: str = "AUTO-MAS maintenance policy",
     get=get_json,
@@ -160,10 +161,36 @@ def publish(
     base_url = validate_target(base_url, public_url, file_id)
     if not token.strip() or "\r" in token or "\n" in token:
         raise PublishError("set the AUTOMAS_TOKEN Actions secret to a data-center Access Key")
-    if len(content) > MAX_BYTES:
-        raise PublishError("status document exceeds size limit")
-    expected = validate_status(json.loads(content.decode("utf-8-sig")))
-    if _matches(public_url, expected, get):
+    if content is None:
+        if clear_game not in GAMES:
+            raise PublishError("select a game to clear when no status file is supplied")
+    elif clear_game is not None:
+        raise PublishError("choose a status file or a game to clear")
+    else:
+        if len(content) > MAX_BYTES:
+            raise PublishError("status document exceeds size limit")
+        expected = validate_status(json.loads(content.decode("utf-8-sig")))
+
+    current = None
+    try:
+        current = validate_status(get(public_url, timeout=10))
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise PublishError(f"cannot compare current public status (HTTP {exc.code})") from None
+    except (OSError, ValueError, TypeError):
+        raise PublishError("cannot compare current public status") from None
+
+    if content is None:
+        if current is None:
+            raise PublishError("no published status to update")
+        if current["games"][clear_game]["maintenance"] is None:
+            return {"state": "unchanged", "public_url": public_url}
+        expected = {
+            **current,
+            "games": {**current["games"], clear_game: {"maintenance": None}},
+        }
+        content = json.dumps(expected, ensure_ascii=False).encode("utf-8")
+    elif current is not None and current["games"] == expected["games"]:
         return {"state": "unchanged", "public_url": public_url}
 
     version_no = None
@@ -223,7 +250,11 @@ def publish(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Synchronize maintain.json to data.auto-mas.top")
-    parser.add_argument("--source", type=Path, default=Path("api/v1/maintain.json"))
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--source", type=Path, default=Path("api/v1/maintain.json"))
+    operation.add_argument(
+        "--clear-game", choices=GAMES, help="clear one game in the currently published status"
+    )
     parser.add_argument(
         "--base-url", default=os.environ.get("AUTOMAS_BASE_URL") or DEFAULT_BASE_URL
     )
@@ -238,10 +269,11 @@ def main() -> int:
                 "set the AUTOMAS_FILE_ID and AUTOMAS_PUBLIC_URL repository variables"
             )
         result = publish(
-            args.source.read_bytes(),
+            None if args.clear_game else args.source.read_bytes(),
             file_id=args.file_id,
             public_url=args.public_url,
             token=os.environ.get("AUTOMAS_TOKEN", ""),
+            clear_game=args.clear_game,
             base_url=args.base_url,
             change_note=args.change_note,
         )

@@ -28,12 +28,13 @@ RESPONSE = {
 }
 
 
-def invoke(**kwargs):
+def invoke(*, clear_game=None, **kwargs):
     return publish(
-        json.dumps(POLICY).encode(),
+        None if clear_game else json.dumps(POLICY).encode(),
         file_id=17,
         public_url=URL,
         token="test-token",
+        clear_game=clear_game,
         sleep=lambda _: None,
         **kwargs,
     )
@@ -44,7 +45,13 @@ def missing(*args, **kwargs):
 
 
 def test_publish_verifies_public_content():
-    downloads = iter([None, POLICY])
+    downloads = iter([HTTPError(URL, 404, "Not found", {}, None), POLICY])
+
+    def get(*args, **kwargs):
+        value = next(downloads)
+        if isinstance(value, HTTPError):
+            raise value
+        return value
 
     def upload(url, token, content, note):
         assert url.endswith("/api/v1/user/files/17/versions")
@@ -52,16 +59,65 @@ def test_publish_verifies_public_content():
         assert json.loads(content) == POLICY
         return RESPONSE
 
-    result = invoke(get=lambda *a, **k: next(downloads), upload=upload)
+    result = invoke(get=get, upload=upload)
     assert result["state"] == "published"
     assert result["version_no"] == 2
 
 
-def test_unchanged_does_not_upload():
+@pytest.mark.parametrize("generated_at", [POLICY["generated_at"], "2026-10-01T10:00:00+08:00"])
+def test_unchanged_does_not_upload(generated_at):
     def upload(*args):
         pytest.fail("Unchanged public policy must not upload")
 
-    assert invoke(get=lambda *a, **k: POLICY, upload=upload)["state"] == "unchanged"
+    public = {**POLICY, "generated_at": generated_at}
+    assert invoke(get=lambda *a, **k: public, upload=upload)["state"] == "unchanged"
+
+
+def test_unavailable_public_status_does_not_upload():
+    def unavailable(*args, **kwargs):
+        raise HTTPError(URL, 503, "Unavailable", {}, None)
+
+    def upload(*args):
+        pytest.fail("An unavailable comparison must not create a version")
+
+    with pytest.raises(PublishError, match="cannot compare current public status"):
+        invoke(get=unavailable, upload=upload)
+
+
+@pytest.mark.parametrize("game", ["arknights", "endfield"])
+def test_clear_game_publishes_only_one_change_and_is_idempotent(game):
+    maintenance = {
+        "planned_start_at": "2026-10-03T10:00:00+08:00",
+        "planned_end_at": "2026-10-03T16:00:00+08:00",
+        "type": "version_update",
+        "source_url": "https://example.com/announcement",
+        "override": False,
+    }
+    games = {game: {"maintenance": maintenance} for game in POLICY["games"]}
+    public = {**POLICY, "games": games}
+    uploads = []
+
+    def get(*args, **kwargs):
+        return public
+
+    def upload(url, token, content, note):
+        nonlocal public
+        public = json.loads(content)
+        uploads.append(public)
+        return RESPONSE
+
+    assert invoke(clear_game=game, get=get, upload=upload)["state"] == "published"
+    assert public == {**POLICY, "games": {**games, game: {"maintenance": None}}}
+    assert invoke(clear_game=game, get=get, upload=upload)["state"] == "unchanged"
+    assert len(uploads) == 1
+
+
+def test_clear_game_requires_a_published_status():
+    def upload(*args):
+        pytest.fail("Clearing must not create a status document from scratch")
+
+    with pytest.raises(PublishError, match="no published status to update"):
+        invoke(clear_game="arknights", get=missing, upload=upload)
 
 
 def test_pending_is_not_success():
@@ -84,13 +140,16 @@ def test_stale_public_download_is_not_success():
 
 @pytest.mark.parametrize("published", [True, False])
 def test_conflict_requires_matching_public_content(published):
-    downloads = iter([None, POLICY])
+    downloads = iter([False, True])
+
+    def get(*args, **kwargs):
+        return POLICY if next(downloads) else missing()
 
     def upload(*args):
         raise HTTPError(URL, 409, "Conflict", {}, None)
 
     if published:
-        assert invoke(get=lambda *a, **k: next(downloads), upload=upload)["state"] == "published"
+        assert invoke(get=get, upload=upload)["state"] == "published"
     else:
         with pytest.raises(PublishError, match="does not match"):
             invoke(get=missing, upload=upload)

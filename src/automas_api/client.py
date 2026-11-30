@@ -7,8 +7,6 @@ from urllib.parse import urlsplit
 from .http import get_json
 from .models import GAMES, Maintenance, aware, parse_timestamp, validate_status
 
-# Allow the daily publishing interval plus one interval of scheduling slack.
-DEFAULT_MAX_AGE = timedelta(hours=48)
 FUTURE_SKEW = timedelta(minutes=5)
 
 
@@ -24,17 +22,18 @@ def evaluate_status(
     game: str,
     *,
     now: datetime | None = None,
-    max_age: timedelta = DEFAULT_MAX_AGE,
+    max_age: timedelta | None = None,
 ) -> Decision:
+    """Use the published window by default, with an optional document age limit."""
     try:
         now = aware(now or datetime.now(UTC))
-        if max_age <= timedelta(0):
+        if max_age is not None and max_age <= timedelta(0):
             raise ValueError("max_age must be positive")
         if game not in GAMES:
             return Decision(False, "unknown_game")
         value = validate_status(document)
         age = now - parse_timestamp(value["generated_at"])
-        if age > max_age:
+        if max_age is not None and age > max_age:
             return Decision(False, "stale_status")
         if age < -FUTURE_SKEW:
             return Decision(False, "future_status")
@@ -55,7 +54,7 @@ def check_maintenance(
     *,
     now: datetime | None = None,
     timeout: float = 3.0,
-    max_age: timedelta = DEFAULT_MAX_AGE,
+    max_age: timedelta | None = None,
     get=get_json,
 ) -> Decision:
     """Fetch on each task start. No stale-cache fallback and no network retries."""

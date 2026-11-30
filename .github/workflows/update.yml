@@ -1,28 +1,10 @@
-name: 更新维护状态 / 标记已开服
+name: 更新维护状态
 
 on:
   schedule:
-    # Daily at 05:07 Asia/Shanghai (21:07 UTC on the previous day).
-    - cron: '7 21 * * *'
+    # Same-day flash updates can expire before the next daily poll.
+    - cron: '17 * * * *'
   workflow_dispatch:
-    inputs:
-      operation:
-        description: 标记提前开服、轮询公告或重试上传
-        required: true
-        type: choice
-        default: mark-opened
-        options:
-          - mark-opened
-          - poll
-          - sync
-      game:
-        description: 标记已开服的游戏（仅 mark-opened 使用）
-        required: true
-        type: choice
-        default: arknights
-        options:
-          - arknights
-          - endfield
   push:
     paths:
       - config/overrides.json
@@ -41,30 +23,13 @@ concurrency:
 jobs:
   update:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    permissions:
-      contents: write # Generated state is written only to refs/heads/data.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Select operation
-        id: mode
-        env:
-          OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'poll' }}
-          GAME: ${{ inputs.game }}
-        run: |
-          case "$OPERATION" in
-            mark-opened|poll|sync) echo "operation=$OPERATION" >> "$GITHUB_OUTPUT" ;;
-            *) echo 'Unknown maintenance operation'; exit 1 ;;
-          esac
-          if [ "$OPERATION" = 'mark-opened' ]; then
-            case "$GAME" in
-              arknights|endfield) ;;
-              *) echo 'Choose a game to mark as opened'; exit 1 ;;
-            esac
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
@@ -75,29 +40,9 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
           uv run pytest -q
-      - name: Load persistent state from data branch
-        env:
-          OPERATION: ${{ steps.mode.outputs.operation }}
-        run: |
-          if [ "$OPERATION" = 'sync' ]; then
-            uv run python -m automas_api.state load --require-existing
-          else
-            uv run python -m automas_api.state load
-          fi
       - name: Poll and merge overrides
         id: generate
-        if: steps.mode.outputs.operation != 'sync'
-        env:
-          MARK_OPENED_GAME: ${{ steps.mode.outputs.operation == 'mark-opened' && inputs.game || '' }}
-        run: |
-          if [ -n "$MARK_OPENED_GAME" ]; then
-            uv run automas-update --allow-source-failures --mark-opened "$MARK_OPENED_GAME"
-          else
-            uv run automas-update --allow-source-failures
-          fi
-      - name: Save policy and opening event to data branch
-        if: steps.mode.outputs.operation != 'sync'
-        run: uv run python -m automas_api.state save
+        run: uv run automas-update --allow-source-failures
       - name: Synchronize data.auto-mas.top
         env:
           AUTOMAS_TOKEN: ${{ secrets.AUTOMAS_TOKEN }}
@@ -110,13 +55,22 @@ jobs:
           uv run python - <<'PY'
           import json
           import os
+          from html import escape
           from pathlib import Path
 
           report_path = Path('poll-report.json')
           if not report_path.exists():
               raise SystemExit(1)
           report = json.loads(report_path.read_text())
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write('```json\n' + json.dumps(report, ensure_ascii=False, indent=2) + '\n```\n')
+          failed = report.pop('failed_announcements', {})
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('<pre>' + escape(json.dumps(report, ensure_ascii=False, indent=2)) + '</pre>\n')
+              for game, notice in failed.items():
+                  text = notice['text'].encode('utf-8')
+                  body = text[:45000].decode('utf-8', errors='ignore')
+                  if len(text) > 45000:
+                      body += '\n[摘要已截断，请通过公告链接查看完整正文]'
+                  original = '\n'.join((notice['title'], notice['url'], '', body))
+                  summary.write(f'\n### 解析失败的公告正文 · {game}\n\n<pre>{escape(original)}</pre>\n')
           raise SystemExit(bool(report['errors']))
           PY

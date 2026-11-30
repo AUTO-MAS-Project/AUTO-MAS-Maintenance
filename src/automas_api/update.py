@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .models import GAMES, timestamp, validate_status
 from .overrides import OpenedOverride, mark_opened, merge, parse_overrides
-from .parser import detect
+from .parser import ParseError, detect, plain_text
 from .providers import PROVIDERS
 
 log = logging.getLogger(__name__)
@@ -31,6 +31,12 @@ def build_status(override_document: object, *, now: datetime, providers=None) ->
         except Exception as exc:
             # Never reuse old maintenance under a fresh generated_at timestamp.
             report["errors"][game] = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, ParseError) and exc.notice is not None:
+                report.setdefault("failed_announcements", {})[game] = {
+                    "title": exc.notice.title,
+                    "url": exc.notice.url,
+                    "text": plain_text(exc.notice.content, normalize=False),
+                }
             log.error("%s: %s", game, report["errors"][game])
         report["detected"][game] = detected.to_dict() if detected else None
         if isinstance(override, OpenedOverride):
@@ -84,13 +90,14 @@ def main() -> int:
             overrides = mark_opened(overrides, args.mark_opened, now)
         status, report = build_status(overrides, now=now)
         write_json(args.output, status)
+        log.info("Wrote %s", args.output)
         write_json(args.report, report)
         if args.mark_opened:
             write_json(args.overrides, overrides)
     except (OSError, ValueError, TypeError) as exc:
         log.error("Update failed: %s", exc)
         return 2
-    log.info("Wrote %s; %d source error(s)", args.output, len(report["errors"]))
+    log.info("Polled announcements; %d source error(s)", len(report["errors"]))
     return int(bool(report["errors"]) and not args.allow_source_failures)
 
 

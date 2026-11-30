@@ -62,3 +62,18 @@ def test_opening_preserves_other_games_opening_record():
     opened = mark_opened(overrides, "arknights", NOW)
     assert opened["games"]["endfield"] == overrides["games"]["endfield"]
     assert "arknights" not in overrides["games"]
+
+
+def test_unchanged_published_window_remains_valid_until_its_end():
+    status, _ = build_status({"schema_version": 1, "games": {}}, now=NOW, providers=providers(NEW))
+    status["generated_at"] = (NOW - timedelta(days=3)).isoformat()
+
+    assert evaluate_status(status, "arknights", now=NEW.published_at).reason == "outside_window"
+    during = parse_timestamp("2026-10-04T12:00:00+08:00")
+    end = parse_timestamp("2026-10-04T16:00:00+08:00")
+    assert evaluate_status(status, "arknights", now=during).skip
+    assert not evaluate_status(status, "arknights", now=end).skip
+    assert (
+        evaluate_status(status, "arknights", now=during, max_age=timedelta(days=2)).reason
+        == "stale_status"
+    )
